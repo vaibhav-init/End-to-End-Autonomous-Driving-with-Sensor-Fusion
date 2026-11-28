@@ -124,6 +124,16 @@ def parse_args():
                         help="scans the two tracks may be apart and still fuse")
     parser.add_argument("--merge-radius-sweep", default="0.0,0.8,1.5")
     parser.add_argument(
+        "--combine-sensors",
+        action="store_true",
+        help="cluster detections from both radar sensors together inside a scan",
+    )
+    parser.add_argument(
+        "--combine-sensor-sweep",
+        action="store_true",
+        help="sweep both sensor modes",
+    )
+    parser.add_argument(
         "--threshold-space",
         choices=("score", "rank"),
         default="score",
@@ -518,7 +528,8 @@ def stitch_tracks(track_ids, frame, points_xy, stitch_gap, gate):
 
 def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
                  track_gate, max_gap, velocity_alpha, stitch_gate=0.0,
-                 stitch_gap=15, points_doppler=None, doppler_gate=None):
+                 stitch_gap=15, points_doppler=None, doppler_gate=None,
+                 combine_sensors=False):
     """Build track ids over every point of one dump.
 
     Tracks are kept separate per sequence and per sensor: two sensors see the
@@ -529,8 +540,19 @@ def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
     track_ids = np.full(len(sequence), -1, dtype=np.int64)
     next_offset = 0
     for name in sorted(set(sequence.tolist())):
-        for sensor_id in sorted(set(sensor[sequence == name].tolist())):
-            mask = (sequence == name) & (sensor == sensor_id)
+        if combine_sensors:
+            # The two sensors observe the same object a fraction of a second
+            # apart, so in the ego frame its points land ~0.5 m from each
+            # other. Clustering them together inside a scan is what lets one
+            # object become one track instead of one per sensor.
+            groups = [np.array(sorted(set(sensor[sequence == name].tolist())))]
+        else:
+            groups = [
+                np.array([value])
+                for value in sorted(set(sensor[sequence == name].tolist()))
+            ]
+        for group in groups:
+            mask = (sequence == name) & np.isin(sensor, group)
             rows = np.flatnonzero(mask)
             scans = []
             for frame_id in sorted(set(frame[rows].tolist())):
@@ -753,18 +775,18 @@ def main():
     test_vr = gather_per_point(test_sequence, test_indices, test_doppler)
 
     def tracks_for(cluster_gate, track_gate, max_gap, stitch_gate, doppler_gate,
-                   merge_radius):
+                   merge_radius, combine_sensors):
         # 0 means "Doppler gating off", which is not the same as a 0 m/s gate.
         doppler_gate = None if doppler_gate is None or doppler_gate <= 0 else doppler_gate
         val = build_tracks(
             val_sequence, val_sensor, val_frame, val_xy,
             cluster_gate, track_gate, max_gap, args.velocity_alpha,
-            stitch_gate, args.stitch_gap, val_vr, doppler_gate,
+            stitch_gate, args.stitch_gap, val_vr, doppler_gate, combine_sensors,
         )
         test = build_tracks(
             test_sequence, test_sensor, test_frame, test_xy,
             cluster_gate, track_gate, max_gap, args.velocity_alpha,
-            stitch_gate, args.stitch_gap, test_vr, doppler_gate,
+            stitch_gate, args.stitch_gap, test_vr, doppler_gate, combine_sensors,
         )
         val = merge_colocated_tracks(
             val_sequence, val_sensor, val_frame, val, val_xy, val_vr,
@@ -795,6 +817,7 @@ def main():
                 stitch_gate,
                 doppler_gate,
                 merge_radius,
+                combine_sensors,
                 aggregate,
                 weight,
             )
@@ -804,6 +827,7 @@ def main():
             for stitch_gate in _floats(args.stitch_gate_sweep)
             for doppler_gate in _floats(args.doppler_gate_sweep)
             for merge_radius in _floats(args.merge_radius_sweep)
+            for combine_sensors in ([False, True] if args.combine_sensor_sweep else [args.combine_sensors])
             for aggregate in args.aggregate_sweep.split(",")
             for weight in _floats(args.weight_sweep)
         ]
@@ -817,6 +841,7 @@ def main():
                 stitch_gate,
                 doppler_gate,
                 merge_radius,
+                combine_sensors,
                 aggregate,
                 weight,
             ) = settings
@@ -827,6 +852,7 @@ def main():
                 stitch_gate,
                 doppler_gate,
                 merge_radius,
+                combine_sensors,
             )
             if key not in cache:
                 cache[key] = tracks_for(*key)
@@ -834,7 +860,7 @@ def main():
                     f"[tracks {len(cache)}/{len(set(item[:6] for item in grid))}] "
                     f"cluster {cluster_gate} track {track_gate} gap {max_gap} "
                     f"stitch {stitch_gate} doppler {doppler_gate} "
-                    f"merge {merge_radius}"
+                    f"merge {merge_radius} sensors {'combined' if combine_sensors else 'separate'}"
                 )
             val_tracks, _ = cache[key]
             val_scores = aggregate_track_scores(
@@ -878,16 +904,17 @@ def main():
             % (best[0], best[1], best[2], best[3], best[4], best[5], best[6],
                best[7], ranking[0]["val_lossoo_f1"])
         )
-        val_tracks, test_tracks = cache[best[:6]]
-        val_scores = aggregate_track_scores(val_tracks, val_raw, best[6], best[7])
-        test_scores = aggregate_track_scores(test_tracks, test_raw, best[6], best[7])
-        (args.cluster_gate, args.track_gate, args.max_gap,
-         args.stitch_gate, args.doppler_gate, args.merge_radius) = best[:6]
-        args.aggregate, weight = best[6], best[7]
+        val_tracks, test_tracks = cache[best[:7]]
+        val_scores = aggregate_track_scores(val_tracks, val_raw, best[7], best[8])
+        test_scores = aggregate_track_scores(test_tracks, test_raw, best[7], best[8])
+        (args.cluster_gate, args.track_gate, args.max_gap, args.stitch_gate,
+         args.doppler_gate, args.merge_radius, args.combine_sensors) = best[:7]
+        args.aggregate, weight = best[7], best[8]
     else:
         val_tracks, test_tracks = tracks_for(
             args.cluster_gate, args.track_gate, args.max_gap,
             args.stitch_gate, args.doppler_gate, args.merge_radius,
+            args.combine_sensors,
         )
         val_scores = aggregate_track_scores(
             val_tracks, val_raw, args.aggregate, args.weight
@@ -922,6 +949,7 @@ def main():
             "merge_radius": args.merge_radius,
             "merge_doppler": args.merge_doppler,
             "merge_time_gap": args.merge_time_gap,
+            "combine_sensors": bool(args.combine_sensors),
             "threshold_space": args.threshold_space,
             "family": args.family,
             "fusion": args.fusion,
