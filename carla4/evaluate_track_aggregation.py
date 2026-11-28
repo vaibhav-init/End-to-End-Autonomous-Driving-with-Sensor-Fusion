@@ -113,6 +113,13 @@ def parse_args():
     parser.add_argument("--max-gap-sweep", default="1,2,3")
     parser.add_argument("--aggregate-sweep", default="mean,median")
     parser.add_argument("--weight-sweep", default="1.0,0.75,0.5")
+    parser.add_argument(
+        "--bootstrap",
+        type=int,
+        default=1000,
+        help="cluster-bootstrap draws over test sequences (0 disables)",
+    )
+    parser.add_argument("--seed", type=int, default=20261129)
     parser.add_argument("--output", required=True)
     return parser.parse_args()
 
@@ -172,6 +179,7 @@ def load_positions(prepared, sequence_names):
         manifest = json.load(handle)
     by_name = {record["name"]: record for record in manifest["sequences"]}
     positions = {}
+    instances = {}
     for name in sorted(set(sequence_names.tolist())):
         record = by_name[name]
         path = Path(record["path"])
@@ -182,7 +190,87 @@ def load_positions(prepared, sequence_names):
                 archive["x_cc"].astype(np.float64),
                 archive["y_cc"].astype(np.float64),
             )
-    return positions
+            instances[name] = archive["instance_id"].astype(np.int64)
+    return positions, instances
+
+
+def gather_per_point(sequence, indices, table):
+    """Map a per-sequence table onto the dump's point order."""
+
+    output = np.empty(len(sequence), dtype=table[sequence[0]].dtype)
+    for name in sorted(set(sequence.tolist())):
+        mask = sequence == name
+        output[mask] = table[name][indices[mask]]
+    return output
+
+
+def tracking_diagnostics(sequence, track_ids, instance_ids, target):
+    """How the tracker compares with the annotated object structure.
+
+    Analysis only -- ``instance_ids`` are annotation and never reach a
+    decision. The numbers say whether the remaining gap to the oracle is
+    fragmentation (one object split across tracks) or over-merging (several
+    objects fused into one track).
+    """
+
+    keys = np.array(
+        [f"{name}|{track}" for name, track in zip(sequence, track_ids)],
+        dtype=object,
+    )
+    unique_keys = np.unique(keys)
+    fragments_per_instance = {}
+    merged_tracks = 0
+    for key in unique_keys:
+        mask = keys == key
+        distinct = np.unique(instance_ids[mask])
+        if len(distinct) > 1:
+            merged_tracks += 1
+    instance_keys = np.array(
+        [f"{name}|{instance}" for name, instance in zip(sequence, instance_ids)],
+        dtype=object,
+    )
+    for instance_key in np.unique(instance_keys):
+        mask = instance_keys == instance_key
+        fragments_per_instance[instance_key] = len(np.unique(keys[mask]))
+    counts = np.array(list(fragments_per_instance.values()))
+    return {
+        "tracks": int(len(unique_keys)),
+        "instances": int(len(counts)),
+        "tracks_merging_instances": int(merged_tracks),
+        "median_tracks_per_instance": float(np.median(counts)),
+        "mean_tracks_per_instance": float(counts.mean()),
+        "fraction_instances_single_track": float(np.mean(counts == 1)),
+    }
+
+
+def bootstrap_f1(target, sequence, predicted, draws, rng):
+    """Cluster bootstrap over sequences with the decision rule frozen."""
+
+    if draws <= 0:
+        return None
+    names = sorted(set(sequence.tolist()))
+    per_sequence = [
+        (target[sequence == name] == 1, predicted[sequence == name])
+        for name in names
+    ]
+    values = np.empty(draws, dtype=np.float64)
+    for draw in range(draws):
+        picks = rng.integers(0, len(names), size=len(names))
+        tp = fp = fn = 0
+        for index in picks:
+            positive, decided = per_sequence[int(index)]
+            tp += int(np.sum(decided & positive))
+            fp += int(np.sum(decided & ~positive))
+            fn += int(np.sum(~decided & positive))
+        precision = tp / max(tp + fp, 1)
+        recall = tp / max(tp + fn, 1)
+        values[draw] = 2.0 * precision * recall / max(precision + recall, 1e-12)
+    return {
+        "draws": int(draws),
+        "mean": float(values.mean()),
+        "low_95": float(np.percentile(values, 2.5)),
+        "high_95": float(np.percentile(values, 97.5)),
+    }
 
 
 # ------------------------------------------------------------- clustering
@@ -431,8 +519,8 @@ def main():
     val_raw = fuse(val_probs)
     test_raw = fuse(test_probs)
 
-    val_positions = load_positions(args.prepared, val_sequence)
-    test_positions = load_positions(args.prepared, test_sequence)
+    val_positions, val_instances = load_positions(args.prepared, val_sequence)
+    test_positions, test_instances = load_positions(args.prepared, test_sequence)
 
     def point_xy(sequence, indices, positions):
         output = np.empty((len(sequence), 2), dtype=np.float64)
@@ -563,6 +651,26 @@ def main():
     }
     if args.sweep:
         report["sweep"] = ranking
+
+    rng = np.random.default_rng(args.seed)
+    val_instance_ids = gather_per_point(val_sequence, val_indices, val_instances)
+    test_instance_ids = gather_per_point(test_sequence, test_indices, test_instances)
+    report["diagnostics"] = {
+        "note": "instance ids are annotation; they are read here only to score the tracker",
+        "val": tracking_diagnostics(
+            val_sequence, val_tracks, val_instance_ids, val_target
+        ),
+        "test": tracking_diagnostics(
+            test_sequence, test_tracks, test_instance_ids, test_target
+        ),
+    }
+    report["bootstrap"] = bootstrap_f1(
+        test_target,
+        test_sequence,
+        test_scores >= threshold,
+        args.bootstrap,
+        rng,
+    )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", encoding="utf-8") as handle:
