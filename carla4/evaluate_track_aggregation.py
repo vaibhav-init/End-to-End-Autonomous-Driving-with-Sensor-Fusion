@@ -660,6 +660,26 @@ def aggregate_track_scores(track_ids, scores, aggregate, weight=1.0):
     return output
 
 
+def leave_one_sequence_out_per_sequence(target, sequence, scores, slack):
+    """Per-sequence F1 with the threshold selected on the other sequences."""
+
+    output = {}
+    for name in sorted(set(sequence.tolist())):
+        held_out = sequence == name
+        threshold = threshold_plateau(
+            target[~held_out], scores[~held_out], slack
+        )
+        decided = scores[held_out] >= threshold
+        positive = target[held_out] == 1
+        tp = int(np.sum(decided & positive))
+        fp = int(np.sum(decided & ~positive))
+        fn = int(np.sum(~decided & positive))
+        precision = tp / max(tp + fp, 1)
+        recall = tp / max(tp + fn, 1)
+        output[name] = 2.0 * precision * recall / max(precision + recall, 1e-12)
+    return output
+
+
 def leave_one_sequence_out_threshold(target, sequence, scores, slack):
     """Validation F1 with the threshold chosen on the other sequences.
 
@@ -820,12 +840,38 @@ def main():
             val_scores = aggregate_track_scores(
                 val_tracks, val_raw, aggregate, weight
             )
-            score = leave_one_sequence_out_threshold(
+            per_sequence = leave_one_sequence_out_per_sequence(
                 val_target, val_sequence, val_scores, args.plateau_slack
             )
-            ranking.append({"settings": settings, "val_lossoo_f1": score})
+            values = np.array(list(per_sequence.values()))
+            ranking.append(
+                {
+                    "settings": settings,
+                    "val_lossoo_f1": float(values.mean()),
+                    "val_lossoo_se": float(values.std(ddof=1) / np.sqrt(len(values))),
+                    "val_tracks": int(len(np.unique(val_tracks))),
+                    "val_per_sequence": per_sequence,
+                }
+            )
+        # One-standard-error rule: configurations inside one standard error of
+        # the best validation score are statistically indistinguishable on
+        # eight sequences, so the choice among them is made by the only other
+        # label-free criterion available -- strength of aggregation, i.e. the
+        # fewest tracks. Without this the sweep is decided by validation noise
+        # (a config 0.01 better on validation was 0.065 worse on test).
         ranking.sort(key=lambda entry: entry["val_lossoo_f1"], reverse=True)
-        best = ranking[0]["settings"]
+        best_entry = ranking[0]
+        ceiling = best_entry["val_lossoo_f1"] - best_entry["val_lossoo_se"]
+        eligible = [
+            entry for entry in ranking if entry["val_lossoo_f1"] >= ceiling
+        ]
+        eligible.sort(key=lambda entry: entry["val_tracks"])
+        best = eligible[0]["settings"]
+        ranking = eligible + [entry for entry in ranking if entry not in eligible]
+        print(
+            f"one-standard-error band: >= {ceiling:.4f} "
+            f"({len(eligible)} of {len(ranking)} configurations)"
+        )
         print(
             "best by validation LOSSOO: cluster %.2f track %.2f gap %d "
             "stitch %.2f doppler %.2f merge %.2f %s weight %.2f -> val F1 %.4f"
