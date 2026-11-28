@@ -108,6 +108,11 @@ def parse_args():
             "validation F1 and score test once for the winner"
         ),
     )
+    parser.add_argument("--stitch-gate", type=float, default=0.0,
+                        help="merge track fragments within this distance (0 disables)")
+    parser.add_argument("--stitch-gap", type=int, default=15,
+                        help="scan gap a stitched fragment may bridge")
+    parser.add_argument("--stitch-gate-sweep", default="0.0,1.0,2.0")
     parser.add_argument("--cluster-gate-sweep", default="0.4,0.6,0.8,1.2")
     parser.add_argument("--track-gate-sweep", default="0.8,1.2,2.0")
     parser.add_argument("--max-gap-sweep", default="1,2,3")
@@ -399,8 +404,70 @@ def track_sequence(scans, track_gate, max_gap, velocity_alpha):
     return track_of_point
 
 
+def stitch_tracks(track_ids, frame, points_xy, stitch_gap, gate):
+    """Merge track fragments that continue one another in time.
+
+    The association gate has to stay tight so two nearby objects are never
+    fused, which means a single object that goes undetected for more than
+    stitch gap restarts as a new track. That is the dominant error the
+    diagnostics show (median two tracks per object). Stitching reconnects
+    fragments only when the later fragment starts within ``stitch_gap`` scans of
+    the earlier one ending and lines up with its constant-velocity prediction,
+    so a stationary look-alike or a crossing object cannot be pulled in.
+    """
+
+    if gate <= 0.0:
+        return track_ids
+    ids = np.unique(track_ids)
+    starts = {}
+    ends = {}
+    for track in ids:
+        selected = track_ids == track
+        order = np.argsort(frame[selected], kind="stable")
+        frames = frame[selected][order]
+        positions = points_xy[selected][order]
+        starts[int(track)] = (int(frames[0]), positions[0])
+        # Velocity from up to the last four scans of the fragment.
+        tail = min(4, len(frames) - 1)
+        if tail >= 1:
+            dt = max(int(frames[-1] - frames[-1 - tail]), 1)
+            velocity = (positions[-1] - positions[-1 - tail]) / dt
+        else:
+            velocity = np.zeros(2)
+        ends[int(track)] = (int(frames[-1]), positions[-1], velocity)
+
+    parent = {int(track): int(track) for track in ids}
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    end_ids = list(ends)
+    for earlier in end_ids:
+        end_frame, end_position, velocity = ends[earlier]
+        for later in end_ids:
+            if later == earlier:
+                continue
+            start_frame, start_position = starts[later]
+            if not 1 <= start_frame - end_frame <= stitch_gap:
+                continue
+            predicted = end_position + velocity * (start_frame - end_frame)
+            if np.linalg.norm(start_position - predicted) <= gate:
+                root_earlier = find(earlier)
+                root_later = find(later)
+                if root_earlier != root_later:
+                    parent[root_later] = root_earlier
+    relabelled = track_ids.copy()
+    for track in ids:
+        relabelled[track_ids == track] = find(int(track))
+    return relabelled
+
+
 def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
-                 track_gate, max_gap, velocity_alpha):
+                 track_gate, max_gap, velocity_alpha, stitch_gate=0.0,
+                 stitch_gap=15):
     """Build track ids over every point of one dump.
 
     Tracks are kept separate per sequence and per sensor: two sensors see the
@@ -439,8 +506,14 @@ def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
                         local_tracks[cursor : cursor + count] + next_offset
                     )
                     cursor += count
+            # Stitch inside the block so fragments from different sequences or
+            # sensors can never be joined.
+            track_ids[rows] = stitch_tracks(
+                track_ids[rows], frame[rows], points_xy[rows],
+                stitch_gap, stitch_gate,
+            )
             if len(local_tracks):
-                next_offset += int(local_tracks.max()) + 1
+                next_offset = int(track_ids[rows].max()) + 1
     return track_ids
 
 
@@ -534,14 +607,16 @@ def main():
     val_xy = point_xy(val_sequence, val_indices, val_positions)
     test_xy = point_xy(test_sequence, test_indices, test_positions)
 
-    def tracks_for(cluster_gate, track_gate, max_gap):
+    def tracks_for(cluster_gate, track_gate, max_gap, stitch_gate):
         val = build_tracks(
             val_sequence, val_sensor, val_frame, val_xy,
             cluster_gate, track_gate, max_gap, args.velocity_alpha,
+            stitch_gate, args.stitch_gap,
         )
         test = build_tracks(
             test_sequence, test_sensor, test_frame, test_xy,
             cluster_gate, track_gate, max_gap, args.velocity_alpha,
+            stitch_gate, args.stitch_gap,
         )
         return val, test
 
@@ -561,25 +636,35 @@ def main():
                 cluster_gate,
                 track_gate,
                 max_gap,
+                stitch_gate,
                 aggregate,
                 weight,
             )
             for cluster_gate in _floats(args.cluster_gate_sweep)
             for track_gate in _floats(args.track_gate_sweep)
             for max_gap in _ints(args.max_gap_sweep)
+            for stitch_gate in _floats(args.stitch_gate_sweep)
             for aggregate in args.aggregate_sweep.split(",")
             for weight in _floats(args.weight_sweep)
         ]
         cache = {}
         ranking = []
         for index, settings in enumerate(grid):
-            cluster_gate, track_gate, max_gap, aggregate, weight = settings
-            key = (cluster_gate, track_gate, max_gap)
+            (
+                cluster_gate,
+                track_gate,
+                max_gap,
+                stitch_gate,
+                aggregate,
+                weight,
+            ) = settings
+            key = (cluster_gate, track_gate, max_gap, stitch_gate)
             if key not in cache:
                 cache[key] = tracks_for(*key)
                 print(
-                    f"[tracks {len(cache)}/{len(set(item[:3] for item in grid))}] "
-                    f"cluster {cluster_gate} track {track_gate} gap {max_gap}"
+                    f"[tracks {len(cache)}/{len(set(item[:4] for item in grid))}] "
+                    f"cluster {cluster_gate} track {track_gate} gap {max_gap} "
+                    f"stitch {stitch_gate}"
                 )
             val_tracks, _ = cache[key]
             val_scores = aggregate_track_scores(
@@ -593,18 +678,19 @@ def main():
         best = ranking[0]["settings"]
         print(
             "best by validation LOSSOO: cluster %.2f track %.2f gap %d "
-            "%s weight %.2f -> val F1 %.4f"
-            % (best[0], best[1], best[2], best[3], best[4],
+            "stitch %.2f %s weight %.2f -> val F1 %.4f"
+            % (best[0], best[1], best[2], best[3], best[4], best[5],
                ranking[0]["val_lossoo_f1"])
         )
-        val_tracks, test_tracks = cache[best[:3]]
-        val_scores = aggregate_track_scores(val_tracks, val_raw, best[3], best[4])
-        test_scores = aggregate_track_scores(test_tracks, test_raw, best[3], best[4])
-        args.cluster_gate, args.track_gate, args.max_gap = best[:3]
-        args.aggregate, weight = best[3], best[4]
+        val_tracks, test_tracks = cache[best[:4]]
+        val_scores = aggregate_track_scores(val_tracks, val_raw, best[4], best[5])
+        test_scores = aggregate_track_scores(test_tracks, test_raw, best[4], best[5])
+        args.cluster_gate, args.track_gate, args.max_gap, stitches = best[:4]
+        args.stitch_gate = stitches
+        args.aggregate, weight = best[4], best[5]
     else:
         val_tracks, test_tracks = tracks_for(
-            args.cluster_gate, args.track_gate, args.max_gap
+            args.cluster_gate, args.track_gate, args.max_gap, args.stitch_gate
         )
         val_scores = aggregate_track_scores(
             val_tracks, val_raw, args.aggregate, args.weight
