@@ -226,6 +226,30 @@ def physical_features(
     ).astype(np.float32, copy=False)
 
 
+def mirror_features(features):
+    """Mirror a feature array about the ego x-axis.
+
+    This is the exact counterpart of the 50% azimuth flip used in training
+    (``PreparedGhostDataset`` negates the azimuth and recomputes the physical
+    features). Azimuth negation changes the sign of the Cartesian y
+    coordinate (column 1) and of sin(azimuth) (column 3); x, range,
+    cos(azimuth), Doppler, age and the frame-relative statistics are
+    invariant.
+
+    Both evaluators used to flip x instead of y, which produces a feature
+    vector no physical point can have. Averaging the model over that view cost
+    roughly 0.30 validation AUPRC, so the transform lives here, next to the
+    feature definition, where a test can pin it to the augmentation.
+
+    Works for torch tensors and numpy arrays alike.
+    """
+
+    mirrored = features.clone() if hasattr(features, "clone") else features.copy()
+    mirrored[..., 1] *= -1.0
+    mirrored[..., 3] *= -1.0
+    return mirrored
+
+
 def snr_db_to_amplitude(snr_db):
     """Map target-list SNR to a stable positive proxy for echo amplitude."""
 

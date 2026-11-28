@@ -33,6 +33,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from evaluate_cross_domain import CrossDomainDataset, load_checkpoint
+from radar.ghost_detection.features import mirror_features
 from radar.ghost_detection.labels import CLASS_NAMES
 from radar.ghost_detection.metrics import BinaryHistogramMetrics
 
@@ -114,18 +115,9 @@ def _parse_spec(text):
 
 
 def _flip_features(features):
-    """Mirror a point cloud about the sensor boresight.
+    """Azimuth-mirror view for test-time augmentation that matches training."""
 
-    Both schemas put x at column 0 and sin(azimuth) at column 3; range,
-    cos(azimuth), Doppler, amplitude statistics, age and density are invariant
-    under a left/right mirror. The detector is trained with the same 50%
-    azimuth flip, so averaging the two views is a valid TTA.
-    """
-
-    flipped = features.clone()
-    flipped[..., 0] *= -1.0
-    flipped[..., 3] *= -1.0
-    return flipped
+    return mirror_features(features)
 
 
 def _predict(module, features, point_mask, tta):

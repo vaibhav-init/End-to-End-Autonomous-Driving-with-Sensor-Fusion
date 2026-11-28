@@ -9,7 +9,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from radar.ghost_detection.dataset import PreparedGhostDataset
-from radar.ghost_detection.features import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
+from radar.ghost_detection.features import (
+    FEATURE_NAMES,
+    FEATURE_SCHEMA_VERSION,
+    mirror_features,
+)
 from radar.ghost_detection.metrics import (
     BinaryHistogramMetrics,
     format_all_confusion_matrices,
@@ -18,16 +22,9 @@ from radar.ghost_detection.model import create_ghost_model
 
 
 def _flip_features(features):
-    """Mirror a point cloud about the sensor boresight.
+    """Azimuth-mirror view for test-time augmentation that matches training."""
 
-    Same transform as evaluate_ghost_transfer.py: x (column 0) and
-    sin(azimuth) (column 3) flip; everything else is mirror-invariant.
-    """
-
-    flipped = features.clone()
-    flipped[..., 0] *= -1.0
-    flipped[..., 3] *= -1.0
-    return flipped
+    return mirror_features(features)
 
 
 def parse_args():
