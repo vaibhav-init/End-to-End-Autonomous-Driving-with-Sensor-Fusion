@@ -116,6 +116,13 @@ def parse_args():
     parser.add_argument("--doppler-gate", type=float, default=None,
                         help="radial-velocity agreement required to link points/tracks, m/s")
     parser.add_argument("--doppler-gate-sweep", default="0.0,0.5,1.0,2.0")
+    parser.add_argument("--merge-radius", type=float, default=0.0,
+                        help="fuse tracks describing one object within this radius (0 disables)")
+    parser.add_argument("--merge-doppler", type=float, default=1.0,
+                        help="radial-velocity agreement required to fuse tracks, m/s")
+    parser.add_argument("--merge-time-gap", type=int, default=5,
+                        help="scans the two tracks may be apart and still fuse")
+    parser.add_argument("--merge-radius-sweep", default="0.0,0.8,1.5")
     parser.add_argument("--stitch-gate-sweep", default="0.0,1.0,2.0")
     parser.add_argument("--cluster-gate-sweep", default="0.4,0.6,0.8,1.2")
     parser.add_argument("--track-gate-sweep", default="0.8,1.2,2.0")
@@ -564,6 +571,62 @@ def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
     return track_ids
 
 
+def merge_colocated_tracks(sequence, sensor, frame, track_ids, points_xy,
+                           points_doppler, radius, doppler_gate, time_gap):
+    """Fuse tracks that describe the same object in space and time.
+
+    Two sources of duplication survive per-sensor tracking: the same object
+    produces one track per radar sensor, and a track that dies restarts as a
+    nearby one. Both are the same physical object, so averaging their scores
+    (instead of deciding twice) is closer to the object-level aggregation that
+    the label structure implies. Pairs are only fused when they are within
+    ``radius``, within ``time_gap`` scans of each other, and agree in Doppler,
+    which is what keeps two different objects apart.
+    """
+
+    if radius <= 0:
+        return track_ids
+    summary = {}
+    for track in np.unique(track_ids):
+        mask = track_ids == track
+        summary[int(track)] = (
+            points_xy[mask].mean(axis=0),
+            float(np.mean(points_doppler[mask])) if points_doppler is not None else 0.0,
+            int(frame[mask].min()),
+            int(frame[mask].max()),
+            sequence[mask][0],
+        )
+    ids = list(summary)
+    parent = {track: track for track in ids}
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    centroids = np.array([summary[track][0] for track in ids])
+    tree = cKDTree(centroids)
+    for left, right in tree.query_pairs(radius, output_type="ndarray"):
+        a, b = ids[int(left)], ids[int(right)]
+        if summary[a][4] != summary[b][4]:
+            continue
+        start_a, end_a = summary[a][2], summary[a][3]
+        start_b, end_b = summary[b][2], summary[b][3]
+        if min(end_a, end_b) - max(start_a, start_b) < -time_gap:
+            continue
+        if doppler_gate is not None:
+            if abs(summary[a][1] - summary[b][1]) > doppler_gate:
+                continue
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            parent[root_b] = root_a
+    merged = track_ids.copy()
+    for track in ids:
+        merged[track_ids == track] = find(track)
+    return merged
+
+
 def aggregate_track_scores(track_ids, scores, aggregate, weight=1.0):
     """Replace each point's score with its track's aggregated score.
 
@@ -660,7 +723,8 @@ def main():
     val_vr = gather_per_point(val_sequence, val_indices, val_doppler)
     test_vr = gather_per_point(test_sequence, test_indices, test_doppler)
 
-    def tracks_for(cluster_gate, track_gate, max_gap, stitch_gate, doppler_gate):
+    def tracks_for(cluster_gate, track_gate, max_gap, stitch_gate, doppler_gate,
+                   merge_radius):
         # 0 means "Doppler gating off", which is not the same as a 0 m/s gate.
         doppler_gate = None if doppler_gate is None or doppler_gate <= 0 else doppler_gate
         val = build_tracks(
@@ -672,6 +736,14 @@ def main():
             test_sequence, test_sensor, test_frame, test_xy,
             cluster_gate, track_gate, max_gap, args.velocity_alpha,
             stitch_gate, args.stitch_gap, test_vr, doppler_gate,
+        )
+        val = merge_colocated_tracks(
+            val_sequence, val_sensor, val_frame, val, val_xy, val_vr,
+            merge_radius, args.merge_doppler, args.merge_time_gap,
+        )
+        test = merge_colocated_tracks(
+            test_sequence, test_sensor, test_frame, test, test_xy, test_vr,
+            merge_radius, args.merge_doppler, args.merge_time_gap,
         )
         return val, test
 
@@ -693,6 +765,7 @@ def main():
                 max_gap,
                 stitch_gate,
                 doppler_gate,
+                merge_radius,
                 aggregate,
                 weight,
             )
@@ -701,28 +774,38 @@ def main():
             for max_gap in _ints(args.max_gap_sweep)
             for stitch_gate in _floats(args.stitch_gate_sweep)
             for doppler_gate in _floats(args.doppler_gate_sweep)
+            for merge_radius in _floats(args.merge_radius_sweep)
             for aggregate in args.aggregate_sweep.split(",")
             for weight in _floats(args.weight_sweep)
         ]
         cache = {}
         ranking = []
-        for index, settings in enumerate(grid):
+        for settings in grid:
             (
                 cluster_gate,
                 track_gate,
                 max_gap,
                 stitch_gate,
                 doppler_gate,
+                merge_radius,
                 aggregate,
                 weight,
             ) = settings
-            key = (cluster_gate, track_gate, max_gap, stitch_gate, doppler_gate)
+            key = (
+                cluster_gate,
+                track_gate,
+                max_gap,
+                stitch_gate,
+                doppler_gate,
+                merge_radius,
+            )
             if key not in cache:
                 cache[key] = tracks_for(*key)
                 print(
-                    f"[tracks {len(cache)}/{len(set(item[:5] for item in grid))}] "
+                    f"[tracks {len(cache)}/{len(set(item[:6] for item in grid))}] "
                     f"cluster {cluster_gate} track {track_gate} gap {max_gap} "
-                    f"stitch {stitch_gate} doppler {doppler_gate}"
+                    f"stitch {stitch_gate} doppler {doppler_gate} "
+                    f"merge {merge_radius}"
                 )
             val_tracks, _ = cache[key]
             val_scores = aggregate_track_scores(
@@ -736,20 +819,20 @@ def main():
         best = ranking[0]["settings"]
         print(
             "best by validation LOSSOO: cluster %.2f track %.2f gap %d "
-            "stitch %.2f doppler %.2f %s weight %.2f -> val F1 %.4f"
+            "stitch %.2f doppler %.2f merge %.2f %s weight %.2f -> val F1 %.4f"
             % (best[0], best[1], best[2], best[3], best[4], best[5], best[6],
-               ranking[0]["val_lossoo_f1"])
+               best[7], ranking[0]["val_lossoo_f1"])
         )
-        val_tracks, test_tracks = cache[best[:5]]
-        val_scores = aggregate_track_scores(val_tracks, val_raw, best[5], best[6])
-        test_scores = aggregate_track_scores(test_tracks, test_raw, best[5], best[6])
+        val_tracks, test_tracks = cache[best[:6]]
+        val_scores = aggregate_track_scores(val_tracks, val_raw, best[6], best[7])
+        test_scores = aggregate_track_scores(test_tracks, test_raw, best[6], best[7])
         (args.cluster_gate, args.track_gate, args.max_gap,
-         args.stitch_gate, args.doppler_gate) = best[:5]
-        args.aggregate, weight = best[5], best[6]
+         args.stitch_gate, args.doppler_gate, args.merge_radius) = best[:6]
+        args.aggregate, weight = best[6], best[7]
     else:
         val_tracks, test_tracks = tracks_for(
             args.cluster_gate, args.track_gate, args.max_gap,
-            args.stitch_gate, args.doppler_gate,
+            args.stitch_gate, args.doppler_gate, args.merge_radius,
         )
         val_scores = aggregate_track_scores(
             val_tracks, val_raw, args.aggregate, args.weight
@@ -774,6 +857,9 @@ def main():
             "aggregate": args.aggregate,
             "aggregate_weight": weight,
             "doppler_gate": args.doppler_gate,
+            "merge_radius": args.merge_radius,
+            "merge_doppler": args.merge_doppler,
+            "merge_time_gap": args.merge_time_gap,
             "family": args.family,
             "fusion": args.fusion,
             "members": members,
