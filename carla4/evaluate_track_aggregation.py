@@ -900,9 +900,11 @@ def main():
         )
         print(
             "best by validation LOSSOO: cluster %.2f track %.2f gap %d "
-            "stitch %.2f doppler %.2f merge %.2f %s weight %.2f -> val F1 %.4f"
-            % (best[0], best[1], best[2], best[3], best[4], best[5], best[6],
-               best[7], ranking[0]["val_lossoo_f1"])
+            "stitch %.2f doppler %.2f merge %.2f sensors %s %s weight %.2f "
+            "-> val F1 %.4f"
+            % (best[0], best[1], best[2], best[3], best[4], best[5],
+               "combined" if best[6] else "separate", best[7], best[8],
+               ranking[0]["val_lossoo_f1"])
         )
         val_tracks, test_tracks = cache[best[:7]]
         val_scores = aggregate_track_scores(val_tracks, val_raw, best[7], best[8])
