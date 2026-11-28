@@ -123,6 +123,15 @@ def parse_args():
     parser.add_argument("--merge-time-gap", type=int, default=5,
                         help="scans the two tracks may be apart and still fuse")
     parser.add_argument("--merge-radius-sweep", default="0.0,0.8,1.5")
+    parser.add_argument(
+        "--threshold-space",
+        choices=("score", "rank"),
+        default="score",
+        help=(
+            "compare the aggregate against a score threshold or against its "
+            "quantile; the quantile survives a shift in the aggregate's scale"
+        ),
+    )
     parser.add_argument("--stitch-gate-sweep", default="0.0,1.0,2.0")
     parser.add_argument("--cluster-gate-sweep", default="0.4,0.6,0.8,1.2")
     parser.add_argument("--track-gate-sweep", default="0.8,1.2,2.0")
@@ -842,6 +851,13 @@ def main():
         )
         weight = args.weight
 
+    if args.threshold_space == "rank":
+        # Thresholding the aggregate's quantile rather than its value: the
+        # validation and test splits can differ by a scale shift in the
+        # aggregate, and a quantile is invariant to it.
+        val_scores = rank_normalise(val_scores)
+        test_scores = rank_normalise(test_scores)
+
     threshold = threshold_plateau(val_target, val_scores, args.plateau_slack)
 
     report = {
@@ -860,6 +876,7 @@ def main():
             "merge_radius": args.merge_radius,
             "merge_doppler": args.merge_doppler,
             "merge_time_gap": args.merge_time_gap,
+            "threshold_space": args.threshold_space,
             "family": args.family,
             "fusion": args.fusion,
             "members": members,
