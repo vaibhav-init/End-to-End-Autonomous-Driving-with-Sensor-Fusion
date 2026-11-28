@@ -94,8 +94,35 @@ def parse_args():
         type=float,
         default=0.002,
     )
+    parser.add_argument(
+        "--weight",
+        type=float,
+        default=1.0,
+        help="weight on the track aggregate; 1.0 uses it alone",
+    )
+    parser.add_argument(
+        "--sweep",
+        action="store_true",
+        help=(
+            "grid-search the tracker settings by leave-one-sequence-out "
+            "validation F1 and score test once for the winner"
+        ),
+    )
+    parser.add_argument("--cluster-gate-sweep", default="0.4,0.6,0.8,1.2")
+    parser.add_argument("--track-gate-sweep", default="0.8,1.2,2.0")
+    parser.add_argument("--max-gap-sweep", default="1,2,3")
+    parser.add_argument("--aggregate-sweep", default="mean,median")
+    parser.add_argument("--weight-sweep", default="1.0,0.75,0.5")
     parser.add_argument("--output", required=True)
     return parser.parse_args()
+
+
+def _floats(text):
+    return [float(value) for value in str(text).split(",") if value.strip()]
+
+
+def _ints(text):
+    return [int(value) for value in str(text).split(",") if value.strip()]
 
 
 # --------------------------------------------------------------- loading
@@ -329,20 +356,52 @@ def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
     return track_ids
 
 
-def aggregate_track_scores(track_ids, scores, aggregate):
-    """Replace each point's score with its track's aggregated score."""
+def aggregate_track_scores(track_ids, scores, aggregate, weight=1.0):
+    """Replace each point's score with its track's aggregated score.
+
+    ``weight`` shrinks the aggregate back towards the raw per-point score,
+    which matters for short tracks where a single noisy detection decides the
+    whole object.
+    """
 
     output = np.array(scores, dtype=np.float64, copy=True)
+    if weight <= 0.0:
+        return output
     for track in np.unique(track_ids):
         selected = track_ids == track
         values = scores[selected]
         if aggregate == "mean":
-            output[selected] = values.mean()
+            aggregated = values.mean()
         elif aggregate == "median":
-            output[selected] = np.median(values)
+            aggregated = np.median(values)
         else:
-            output[selected] = values.max()
+            aggregated = values.max()
+        output[selected] = weight * aggregated + (1.0 - weight) * values
     return output
+
+
+def leave_one_sequence_out_threshold(target, sequence, scores, slack):
+    """Validation F1 with the threshold chosen on the other sequences.
+
+    This is the criterion used to compare tracker settings: it estimates how
+    well a threshold transfers to a scenario the selection never saw, which is
+    the only thing that matters for the final test number.
+    """
+
+    predicted = np.zeros(len(target), dtype=bool)
+    for name in sorted(set(sequence.tolist())):
+        held_out = sequence == name
+        threshold = threshold_plateau(
+            target[~held_out], scores[~held_out], slack
+        )
+        predicted[held_out] = scores[held_out] >= threshold
+    positive = target == 1
+    tp = int(np.sum(predicted & positive))
+    fp = int(np.sum(predicted & ~positive))
+    fn = int(np.sum(~predicted & positive))
+    precision = tp / max(tp + fp, 1)
+    recall = tp / max(tp + fn, 1)
+    return 2.0 * precision * recall / max(precision + recall, 1e-12)
 
 
 def main():
@@ -387,32 +446,100 @@ def main():
     val_xy = point_xy(val_sequence, val_indices, val_positions)
     test_xy = point_xy(test_sequence, test_indices, test_positions)
 
-    print(f"building tracks: cluster gate {args.cluster_gate} m, "
-          f"track gate {args.track_gate} m, max gap {args.max_gap}")
-    val_tracks = build_tracks(
-        val_sequence, val_sensor, val_frame, val_xy,
-        args.cluster_gate, args.track_gate, args.max_gap, args.velocity_alpha,
-    )
-    test_tracks = build_tracks(
-        test_sequence, test_sensor, test_frame, test_xy,
-        args.cluster_gate, args.track_gate, args.max_gap, args.velocity_alpha,
-    )
+    def tracks_for(cluster_gate, track_gate, max_gap):
+        val = build_tracks(
+            val_sequence, val_sensor, val_frame, val_xy,
+            cluster_gate, track_gate, max_gap, args.velocity_alpha,
+        )
+        test = build_tracks(
+            test_sequence, test_sensor, test_frame, test_xy,
+            cluster_gate, track_gate, max_gap, args.velocity_alpha,
+        )
+        return val, test
 
-    val_scores = aggregate_track_scores(val_tracks, val_raw, args.aggregate)
-    test_scores = aggregate_track_scores(test_tracks, test_raw, args.aggregate)
+    baseline_threshold = threshold_plateau(
+        val_target, val_raw, args.plateau_slack
+    )
+    baseline = {
+        "val_threshold": baseline_threshold,
+        "test": confusion(test_target, test_raw, baseline_threshold),
+    }
+
+    if args.sweep:
+        # Settings are compared by leave-one-sequence-out validation F1, which
+        # estimates threshold transfer. Test is scored once, for the winner.
+        grid = [
+            (
+                cluster_gate,
+                track_gate,
+                max_gap,
+                aggregate,
+                weight,
+            )
+            for cluster_gate in _floats(args.cluster_gate_sweep)
+            for track_gate in _floats(args.track_gate_sweep)
+            for max_gap in _ints(args.max_gap_sweep)
+            for aggregate in args.aggregate_sweep.split(",")
+            for weight in _floats(args.weight_sweep)
+        ]
+        cache = {}
+        ranking = []
+        for index, settings in enumerate(grid):
+            cluster_gate, track_gate, max_gap, aggregate, weight = settings
+            key = (cluster_gate, track_gate, max_gap)
+            if key not in cache:
+                cache[key] = tracks_for(*key)
+                print(
+                    f"[tracks {len(cache)}/{len(set(item[:3] for item in grid))}] "
+                    f"cluster {cluster_gate} track {track_gate} gap {max_gap}"
+                )
+            val_tracks, _ = cache[key]
+            val_scores = aggregate_track_scores(
+                val_tracks, val_raw, aggregate, weight
+            )
+            score = leave_one_sequence_out_threshold(
+                val_target, val_sequence, val_scores, args.plateau_slack
+            )
+            ranking.append({"settings": settings, "val_lossoo_f1": score})
+        ranking.sort(key=lambda entry: entry["val_lossoo_f1"], reverse=True)
+        best = ranking[0]["settings"]
+        print(
+            "best by validation LOSSOO: cluster %.2f track %.2f gap %d "
+            "%s weight %.2f -> val F1 %.4f"
+            % (best[0], best[1], best[2], best[3], best[4],
+               ranking[0]["val_lossoo_f1"])
+        )
+        val_tracks, test_tracks = cache[best[:3]]
+        val_scores = aggregate_track_scores(val_tracks, val_raw, best[3], best[4])
+        test_scores = aggregate_track_scores(test_tracks, test_raw, best[3], best[4])
+        args.cluster_gate, args.track_gate, args.max_gap = best[:3]
+        args.aggregate, weight = best[3], best[4]
+    else:
+        val_tracks, test_tracks = tracks_for(
+            args.cluster_gate, args.track_gate, args.max_gap
+        )
+        val_scores = aggregate_track_scores(
+            val_tracks, val_raw, args.aggregate, args.weight
+        )
+        test_scores = aggregate_track_scores(
+            test_tracks, test_raw, args.aggregate, args.weight
+        )
+        weight = args.weight
+
     threshold = threshold_plateau(val_target, val_scores, args.plateau_slack)
 
     report = {
         "protocol": {
             "note": (
-                "tracking uses geometry and time only; the threshold is "
-                "selected on validation and applied to test once"
+                "tracking uses geometry and time only; every setting and the "
+                "threshold come from validation, and test is scored once"
             ),
             "cluster_gate_m": args.cluster_gate,
             "track_gate_m": args.track_gate,
             "max_gap": args.max_gap,
             "velocity_alpha": args.velocity_alpha,
             "aggregate": args.aggregate,
+            "aggregate_weight": weight,
             "family": args.family,
             "fusion": args.fusion,
             "members": members,
@@ -430,18 +557,12 @@ def main():
         "val_threshold": threshold,
         "val": confusion(val_target, val_scores, threshold),
         "test": confusion(test_target, test_scores, threshold),
-        "baseline_point_level": {
-            "val_threshold": threshold_plateau(
-                val_target, val_raw, args.plateau_slack
-            ),
-            "test": confusion(
-                test_target, test_raw,
-                threshold_plateau(val_target, val_raw, args.plateau_slack),
-            ),
-        },
+        "baseline_point_level": baseline,
         # Test-fitted diagnostic only: how much is lost to threshold transfer.
         "test_oracle_f1": float(f1_curve(test_target, test_scores)[1].max()),
     }
+    if args.sweep:
+        report["sweep"] = ranking
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", encoding="utf-8") as handle:
