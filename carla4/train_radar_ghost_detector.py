@@ -101,9 +101,29 @@ def parse_args():
     )
     parser.add_argument(
         "--select-metric",
-        choices=("auprc", "auroc"),
+        choices=("auprc", "auroc", "best_f1"),
         default="auprc",
-        help="validation metric used to keep the best checkpoint",
+        help=(
+            "validation metric used to keep the best checkpoint. best_f1 is "
+            "the validation maximum-F1 point, which matches the current "
+            "objective but is noisier than auprc"
+        ),
+    )
+    parser.add_argument(
+        "--loss",
+        choices=("bce", "focal"),
+        default="bce",
+        help=(
+            "training loss. focal down-weights points the model already "
+            "separates, which targets the precision/recall overlap region "
+            "that caps F1 on unseen scenarios (Lin et al., ICCV 2017)"
+        ),
+    )
+    parser.add_argument(
+        "--focal-gamma",
+        type=float,
+        default=2.0,
+        help="focusing exponent for --loss focal",
     )
     parser.add_argument(
         "--freeze-backbone-epochs",
@@ -219,6 +239,8 @@ def run_epoch(
     optimizer=None,
     max_real_fpr=0.01,
     label_smoothing=0.0,
+    loss_name="bce",
+    focal_gamma=2.0,
 ):
     """Run one epoch over a loader.
 
@@ -235,6 +257,12 @@ def run_epoch(
     histogram bin and sets a hard floor on the achievable false-positive
     rate, which is what saturated the v1 run's operating threshold at 0.9995.
     Metrics are always computed against the *unsmoothed* targets.
+
+    ``loss_name="focal"`` keeps the same class weighting and then scales each
+    point's loss by ``(1 - p_t) ** focal_gamma``, so most of the gradient
+    comes from points the model has not yet separated. Those points sit in
+    the precision/recall overlap region that decides F1, and a plain BCE
+    fit spends its capacity on the easy majority instead.
     """
 
     training = optimizer is not None
@@ -274,7 +302,16 @@ def run_epoch(
                 selected_logits,
                 loss_targets,
                 pos_weight=torch.tensor(pos_weight, device=device),
+                reduction="none",
             )
+            if loss_name == "focal":
+                probability = torch.sigmoid(selected_logits)
+                probability_of_target = (
+                    probability * loss_targets
+                    + (1.0 - probability) * (1.0 - loss_targets)
+                )
+                loss = loss * (1.0 - probability_of_target) ** focal_gamma
+            loss = loss.mean()
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -431,6 +468,8 @@ def main():
             optimizer=optimizer,
             max_real_fpr=args.max_real_fpr,
             label_smoothing=args.label_smoothing,
+            loss_name=args.loss,
+            focal_gamma=args.focal_gamma,
         )
         with torch.no_grad():
             val_metrics = run_epoch(
