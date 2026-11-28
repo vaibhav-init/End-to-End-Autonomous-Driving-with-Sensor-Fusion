@@ -124,6 +124,16 @@ def parse_args():
                         help="scans the two tracks may be apart and still fuse")
     parser.add_argument("--merge-radius-sweep", default="0.0,0.8,1.5")
     parser.add_argument(
+        "--order",
+        choices=("fuse_then_aggregate", "aggregate_then_fuse"),
+        default="fuse_then_aggregate",
+        help=(
+            "fuse the members first and average inside a track, or average "
+            "inside a track per member and fuse afterwards. The second order "
+            "denoises each member before fusion"
+        ),
+    )
+    parser.add_argument(
         "--combine-sensors",
         action="store_true",
         help="cluster detections from both radar sensors together inside a scan",
@@ -918,12 +928,38 @@ def main():
             args.stitch_gate, args.doppler_gate, args.merge_radius,
             args.combine_sensors,
         )
-        val_scores = aggregate_track_scores(
-            val_tracks, val_raw, args.aggregate, args.weight
-        )
-        test_scores = aggregate_track_scores(
-            test_tracks, test_raw, args.aggregate, args.weight
-        )
+        if args.order == "aggregate_then_fuse":
+            val_scores = np.mean(
+                [
+                    aggregate_track_scores(
+                        val_tracks,
+                        rank_normalise(val_probs[name]),
+                        args.aggregate,
+                        args.weight,
+                    )
+                    for name in members
+                ],
+                axis=0,
+            )
+            test_scores = np.mean(
+                [
+                    aggregate_track_scores(
+                        test_tracks,
+                        rank_normalise(test_probs[name]),
+                        args.aggregate,
+                        args.weight,
+                    )
+                    for name in members
+                ],
+                axis=0,
+            )
+        else:
+            val_scores = aggregate_track_scores(
+                val_tracks, val_raw, args.aggregate, args.weight
+            )
+            test_scores = aggregate_track_scores(
+                test_tracks, test_raw, args.aggregate, args.weight
+            )
         weight = args.weight
 
     if args.threshold_space == "rank":
@@ -953,6 +989,7 @@ def main():
             "merge_time_gap": args.merge_time_gap,
             "combine_sensors": bool(args.combine_sensors),
             "threshold_space": args.threshold_space,
+            "order": args.order,
             "family": args.family,
             "fusion": args.fusion,
             "members": members,
