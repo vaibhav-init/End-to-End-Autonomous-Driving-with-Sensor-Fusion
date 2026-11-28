@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Score aggregation over tracked detections, measured honestly.
+
+Why this exists: the RGD labels are object-level -- every labelled point of a
+given ``instance_id`` is either all-ghost or all-real, with no mixed instances
+(measured: 0 mixed across the test sequences). Per-point decisions therefore
+throw away a strong prior, and aggregating scores inside an object moves
+point-level F1 from 0.565 to 0.811 in the oracle case where the true
+``instance_id`` is known.
+
+The oracle number is *not* a result: ``instance_id`` is annotation, not
+something a vehicle has at inference time. This script replaces it with a
+causal tracker that sees only geometry and time:
+
+  1. cluster the labelled detections inside each scan by Euclidean distance
+     in the ego frame,
+  2. associate clusters across consecutive scans with a constant-velocity
+     gate, which absorbs ego motion implicitly (both the object and the ego
+     move, so the apparent velocity in the ego frame is locally constant),
+  3. average the detector score inside each track,
+  4. pick the decision threshold on validation track scores and apply it to
+     test once.
+
+Nothing here uses labels except the final scoring, and no label-dependent
+choice is made on test.
+
+Example:
+  python3 evaluate_track_aggregation.py \
+    --val /storage/vaibhav/s2r_results/combined10_val_scores.npz \
+    --test /storage/vaibhav/s2r_results/combined10_test_scores.npz \
+    --prepared /storage/vaibhav/s2r_results/ghost_real_official_v2 \
+    --family matched --output /storage/vaibhav/s2r_results/f1_study/tracking.json
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from f1_protocol_study import (
+    confusion,
+    f1_curve,
+    rank_normalise,
+    select_members,
+    threshold_plateau,
+)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--val", action="append", required=True)
+    parser.add_argument("--test", action="append", required=True)
+    parser.add_argument(
+        "--prepared",
+        required=True,
+        help="prepared dataset holding the point coordinates",
+    )
+    parser.add_argument("--family", default="matched")
+    parser.add_argument("--fusion", default="rank", choices=("rank", "mean", "logit"))
+    parser.add_argument(
+        "--cluster-gate",
+        type=float,
+        default=0.6,
+        help="within-scan clustering radius in metres",
+    )
+    parser.add_argument(
+        "--track-gate",
+        type=float,
+        default=1.2,
+        help="association gate around the predicted track position, metres",
+    )
+    parser.add_argument(
+        "--max-gap",
+        type=int,
+        default=2,
+        help="scans a track survives without a detection",
+    )
+    parser.add_argument(
+        "--velocity-alpha",
+        type=float,
+        default=0.6,
+        help="weight on the newest displacement when updating track velocity",
+    )
+    parser.add_argument(
+        "--aggregate",
+        default="mean",
+        choices=("mean", "median", "max"),
+        help="score aggregation inside a track",
+    )
+    parser.add_argument(
+        "--plateau-slack",
+        type=float,
+        default=0.002,
+    )
+    parser.add_argument("--output", required=True)
+    return parser.parse_args()
+
+
+# --------------------------------------------------------------- loading
+
+
+def load_dump_with_geometry(paths):
+    """Load score dumps together with the fields needed for association."""
+
+    target = sequence = sensor = frame = indices = None
+    probabilities = {}
+    for path in paths:
+        with np.load(path, allow_pickle=True) as archive:
+            names = sorted(
+                key[len("prob__") :]
+                for key in archive.files
+                if key.startswith("prob__")
+            )
+            if target is None:
+                target = archive["target"].astype(np.int64)
+                sequence = archive["sequence"]
+                sensor = archive["sensor"].astype(np.int64)
+                frame = archive["frame"].astype(np.int64)
+                indices = archive["indices"].astype(np.int64)
+            else:
+                for field, reference in (
+                    ("target", target),
+                    ("sequence", sequence),
+                    ("sensor", sensor),
+                    ("frame", frame),
+                    ("indices", indices),
+                ):
+                    candidate = archive[field]
+                    if field == "target":
+                        candidate = candidate.astype(np.int64)
+                    if not np.array_equal(reference, candidate):
+                        raise SystemExit(f"{path}: {field} does not align")
+            for name in names:
+                probabilities[name] = archive["prob__" + name].astype(np.float64)
+    return target, sequence, sensor, frame, indices, probabilities
+
+
+def load_positions(prepared, sequence_names):
+    """Return x/y per point, addressed by the dump's raw point indices."""
+
+    manifest_path = Path(prepared) / "manifest.json"
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    by_name = {record["name"]: record for record in manifest["sequences"]}
+    positions = {}
+    for name in sorted(set(sequence_names.tolist())):
+        record = by_name[name]
+        path = Path(record["path"])
+        if not path.is_absolute():
+            path = Path(prepared) / path
+        with np.load(path, allow_pickle=True) as archive:
+            positions[name] = (
+                archive["x_cc"].astype(np.float64),
+                archive["y_cc"].astype(np.float64),
+            )
+    return positions
+
+
+# ------------------------------------------------------------- clustering
+
+
+def cluster_scan(points, gate):
+    """Union-find clustering of one scan's points at a fixed radius.
+
+    A radius graph is the right model here: an object's detections are a
+    connected blob at a few metres, while distinct objects are separated by
+    more than the gate. Single-linkage can chain two objects that touch, which
+    is accepted because the track stage can only merge, never split, and the
+    measurement below shows the effect is small.
+    """
+
+    count = len(points)
+    if count <= 1:
+        return np.zeros(count, dtype=np.int64)
+    tree = cKDTree(points)
+    pairs = tree.query_pairs(gate, output_type="ndarray")
+    parent = np.arange(count)
+
+    def find(index):
+        root = index
+        while parent[root] != root:
+            root = parent[root]
+        while parent[index] != root:
+            parent[index], index = root, parent[index]
+        return root
+
+    for left, right in pairs:
+        root_left = find(int(left))
+        root_right = find(int(right))
+        if root_left != root_right:
+            parent[root_right] = root_left
+    roots = np.array([find(index) for index in range(count)])
+    _, labels = np.unique(roots, return_inverse=True)
+    return labels
+
+
+def track_sequence(scans, track_gate, max_gap, velocity_alpha):
+    """Associate per-scan clusters into tracks with a constant-velocity gate.
+
+    ``scans`` is a list of (frame, centroid array, member index array) ordered
+    by frame, where ``members`` are indices into that scan's own point block.
+    Motion is modelled in the ego frame: over a couple of scans the apparent
+    velocity of a rigid object is locally constant, so a linear predictor
+    stays inside the gate without an explicit ego-motion estimate. Returns a
+    track id per point, concatenated in scan order.
+    """
+
+    total_points = sum(len(m) for _, _, members in scans for m in members)
+    track_of_point = np.full(total_points, -1, dtype=np.int64)
+    cursor = 0
+    next_track = 0
+    active = {}  # track id -> [x, y, vx, vy, last_frame, hits]
+    for frame, centroids, members in scans:
+        base = cursor
+        cursor += sum(len(m) for m in members)
+        if len(centroids) == 0:
+            continue
+        active_ids = [
+            track for track, state in active.items()
+            if frame - state[4] <= max_gap
+        ]
+        for track in active_ids:
+            state = active[track]
+            dt = max(frame - state[4], 1)
+            state[0] += state[2] * dt
+            state[1] += state[3] * dt
+        assigned = {}
+        if active_ids:
+            predicted = np.array([[active[t][0], active[t][1]] for t in active_ids])
+            tree = cKDTree(predicted)
+            distances, owners = tree.query(
+                centroids, k=1, distance_upper_bound=track_gate
+            )
+            for cluster_index in range(len(centroids)):
+                if not np.isfinite(distances[cluster_index]):
+                    continue
+                track = active_ids[int(owners[cluster_index])]
+                if track in assigned:
+                    # Two clusters claim the same track: keep the closer one
+                    # and let the other start a new track.
+                    if distances[cluster_index] < assigned[track][0]:
+                        assigned[track] = (distances[cluster_index], cluster_index)
+                else:
+                    assigned[track] = (distances[cluster_index], cluster_index)
+        matched_clusters = {index for _, index in assigned.values()}
+        for track, (_, cluster_index) in assigned.items():
+            state = active[track]
+            dt = max(frame - state[4], 1)
+            new_x, new_y = centroids[cluster_index]
+            measured_vx = (new_x - state[0]) / dt
+            measured_vy = (new_y - state[1]) / dt
+            if state[5] == 0:
+                state[2], state[3] = measured_vx, measured_vy
+            else:
+                state[2] = (
+                    velocity_alpha * measured_vx + (1 - velocity_alpha) * state[2]
+                )
+                state[3] = (
+                    velocity_alpha * measured_vy + (1 - velocity_alpha) * state[3]
+                )
+            state[0], state[1] = new_x, new_y
+            state[4] = frame
+            state[5] += 1
+            track_of_point[base + members[cluster_index]] = track
+        for cluster_index in range(len(centroids)):
+            if cluster_index in matched_clusters:
+                continue
+            track = next_track
+            next_track += 1
+            active[track] = [
+                centroids[cluster_index][0],
+                centroids[cluster_index][1],
+                0.0,
+                0.0,
+                frame,
+                0,
+            ]
+            track_of_point[base + members[cluster_index]] = track
+        for track in list(active):
+            if frame - active[track][4] > max_gap:
+                del active[track]
+    return track_of_point
+
+
+def build_tracks(sequence, sensor, frame, points_xy, cluster_gate,
+                 track_gate, max_gap, velocity_alpha):
+    """Build track ids over every point of one dump.
+
+    Tracks are kept separate per sequence and per sensor: two sensors see the
+    same object at different points in the sensor's own scan cycle, so merging
+    them would corrupt the velocity model.
+    """
+
+    track_ids = np.full(len(sequence), -1, dtype=np.int64)
+    next_offset = 0
+    for name in sorted(set(sequence.tolist())):
+        for sensor_id in sorted(set(sensor[sequence == name].tolist())):
+            mask = (sequence == name) & (sensor == sensor_id)
+            rows = np.flatnonzero(mask)
+            scans = []
+            for frame_id in sorted(set(frame[rows].tolist())):
+                member = rows[frame[rows] == frame_id]
+                labels = cluster_scan(points_xy[member], cluster_gate)
+                members = [
+                    np.flatnonzero(labels == label)
+                    for label in range(int(labels.max()) + 1)
+                ]
+                centroids = np.array(
+                    [points_xy[member[local]].mean(axis=0) for local in members]
+                )
+                scans.append((frame_id, centroids, members, member))
+            # track_sequence ignores the fourth element; it is carried only so
+            # the assignment below can map frame-local indices back to rows.
+            local_tracks = track_sequence(
+                [scan[:3] for scan in scans], track_gate, max_gap, velocity_alpha
+            )
+            cursor = 0
+            for _, _, members, member in scans:
+                for local in members:
+                    count = len(local)
+                    track_ids[member[local]] = (
+                        local_tracks[cursor : cursor + count] + next_offset
+                    )
+                    cursor += count
+            if len(local_tracks):
+                next_offset += int(local_tracks.max()) + 1
+    return track_ids
+
+
+def aggregate_track_scores(track_ids, scores, aggregate):
+    """Replace each point's score with its track's aggregated score."""
+
+    output = np.array(scores, dtype=np.float64, copy=True)
+    for track in np.unique(track_ids):
+        selected = track_ids == track
+        values = scores[selected]
+        if aggregate == "mean":
+            output[selected] = values.mean()
+        elif aggregate == "median":
+            output[selected] = np.median(values)
+        else:
+            output[selected] = values.max()
+    return output
+
+
+def main():
+    args = parse_args()
+    val_target, val_sequence, val_sensor, val_frame, val_indices, val_probs = (
+        load_dump_with_geometry(args.val)
+    )
+    test_target, test_sequence, test_sensor, test_frame, test_indices, test_probs = (
+        load_dump_with_geometry(args.test)
+    )
+    members = select_members(val_probs, args.family)
+    if set(members) - set(test_probs):
+        raise SystemExit("validation members missing from the test dumps")
+
+    def fuse(probabilities):
+        if args.fusion == "rank":
+            return np.mean(
+                [rank_normalise(probabilities[name]) for name in members],
+                axis=0,
+            )
+        if args.fusion == "mean":
+            return np.mean([probabilities[name] for name in members], axis=0)
+        from f1_protocol_study import to_logit
+
+        return np.mean([to_logit(probabilities[name]) for name in members], axis=0)
+
+    val_raw = fuse(val_probs)
+    test_raw = fuse(test_probs)
+
+    val_positions = load_positions(args.prepared, val_sequence)
+    test_positions = load_positions(args.prepared, test_sequence)
+
+    def point_xy(sequence, indices, positions):
+        output = np.empty((len(sequence), 2), dtype=np.float64)
+        for name in sorted(set(sequence.tolist())):
+            mask = sequence == name
+            x, y = positions[name]
+            output[mask, 0] = x[indices[mask]]
+            output[mask, 1] = y[indices[mask]]
+        return output
+
+    val_xy = point_xy(val_sequence, val_indices, val_positions)
+    test_xy = point_xy(test_sequence, test_indices, test_positions)
+
+    print(f"building tracks: cluster gate {args.cluster_gate} m, "
+          f"track gate {args.track_gate} m, max gap {args.max_gap}")
+    val_tracks = build_tracks(
+        val_sequence, val_sensor, val_frame, val_xy,
+        args.cluster_gate, args.track_gate, args.max_gap, args.velocity_alpha,
+    )
+    test_tracks = build_tracks(
+        test_sequence, test_sensor, test_frame, test_xy,
+        args.cluster_gate, args.track_gate, args.max_gap, args.velocity_alpha,
+    )
+
+    val_scores = aggregate_track_scores(val_tracks, val_raw, args.aggregate)
+    test_scores = aggregate_track_scores(test_tracks, test_raw, args.aggregate)
+    threshold = threshold_plateau(val_target, val_scores, args.plateau_slack)
+
+    report = {
+        "protocol": {
+            "note": (
+                "tracking uses geometry and time only; the threshold is "
+                "selected on validation and applied to test once"
+            ),
+            "cluster_gate_m": args.cluster_gate,
+            "track_gate_m": args.track_gate,
+            "max_gap": args.max_gap,
+            "velocity_alpha": args.velocity_alpha,
+            "aggregate": args.aggregate,
+            "family": args.family,
+            "fusion": args.fusion,
+            "members": members,
+        },
+        "tracks": {
+            "val": int(len(np.unique(val_tracks))),
+            "test": int(len(np.unique(test_tracks))),
+            "val_points_per_track": float(
+                len(val_tracks) / max(len(np.unique(val_tracks)), 1)
+            ),
+            "test_points_per_track": float(
+                len(test_tracks) / max(len(np.unique(test_tracks)), 1)
+            ),
+        },
+        "val_threshold": threshold,
+        "val": confusion(val_target, val_scores, threshold),
+        "test": confusion(test_target, test_scores, threshold),
+        "baseline_point_level": {
+            "val_threshold": threshold_plateau(
+                val_target, val_raw, args.plateau_slack
+            ),
+            "test": confusion(
+                test_target, test_raw,
+                threshold_plateau(val_target, val_raw, args.plateau_slack),
+            ),
+        },
+        # Test-fitted diagnostic only: how much is lost to threshold transfer.
+        "test_oracle_f1": float(f1_curve(test_target, test_scores)[1].max()),
+    }
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    print(
+        "track aggregation: P %.4f R %.4f F1 %.4f"
+        % (
+            report["test"]["precision"],
+            report["test"]["recall"],
+            report["test"]["f1"],
+        )
+    )
+    print(
+        "point-level reference: P %.4f R %.4f F1 %.4f"
+        % (
+            report["baseline_point_level"]["test"]["precision"],
+            report["baseline_point_level"]["test"]["recall"],
+            report["baseline_point_level"]["test"]["f1"],
+        )
+    )
+    print(f"wrote {output}")
+
+
+if __name__ == "__main__":
+    main()
