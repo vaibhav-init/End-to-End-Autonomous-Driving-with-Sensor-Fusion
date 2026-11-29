@@ -59,7 +59,11 @@ def parse_args():
         help="prepared dataset holding the point coordinates",
     )
     parser.add_argument("--family", default="matched")
-    parser.add_argument("--fusion", default="rank", choices=("rank", "mean", "logit"))
+    parser.add_argument(
+        "--fusion",
+        default="rank",
+        choices=("rank", "rank_median", "mean", "logit"),
+    )
     parser.add_argument(
         "--cluster-gate",
         type=float,
@@ -795,6 +799,11 @@ def main():
             )
         if args.fusion == "mean":
             return np.mean([probabilities[name] for name in members], axis=0)
+        if args.fusion == "rank_median":
+            return np.median(
+                [rank_normalise(probabilities[name]) for name in members],
+                axis=0,
+            )
         from f1_protocol_study import to_logit
 
         return np.mean([to_logit(probabilities[name]) for name in members], axis=0)
