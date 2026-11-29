@@ -125,6 +125,8 @@ def parse_args():
     parser.add_argument("--merge-radius-sweep", default="0.0,0.8,1.5")
     parser.add_argument("--pool-radius", type=float, default=0.0,
                         help="space-time pooling radius in metres (0 disables)")
+    parser.add_argument("--pool-blend", type=float, default=1.0,
+                        help="weight on the pooled score when combining with the track aggregate")
     parser.add_argument("--pool-frames", type=int, default=3,
                         help="space-time pooling half-window in scans")
     parser.add_argument(
@@ -1000,14 +1002,20 @@ def main():
         weight = args.weight
 
     if args.pool_radius > 0:
-        val_scores = neighbourhood_scores(
+        # Blend the association-based and the neighbourhood-based object
+        # score. They are two estimators of the same quantity and their errors
+        # are not identical, so a weighted average is the natural combination.
+        blend = float(np.clip(args.pool_blend, 0.0, 1.0))
+        val_pooled = neighbourhood_scores(
             val_sequence, val_sensor, val_frame, val_xy, val_scores,
             args.pool_radius, args.pool_frames,
         )
-        test_scores = neighbourhood_scores(
+        test_pooled = neighbourhood_scores(
             test_sequence, test_sensor, test_frame, test_xy, test_scores,
             args.pool_radius, args.pool_frames,
         )
+        val_scores = (1.0 - blend) * val_scores + blend * val_pooled
+        test_scores = (1.0 - blend) * test_scores + blend * test_pooled
 
     if args.threshold_space == "rank":
         # Thresholding the aggregate's quantile rather than its value: the
@@ -1038,6 +1046,7 @@ def main():
             "threshold_space": args.threshold_space,
             "pool_radius": args.pool_radius,
             "pool_frames": args.pool_frames,
+            "pool_blend": args.pool_blend,
             "order": args.order,
             "family": args.family,
             "fusion": args.fusion,
