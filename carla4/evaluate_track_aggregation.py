@@ -123,6 +123,10 @@ def parse_args():
     parser.add_argument("--merge-time-gap", type=int, default=5,
                         help="scans the two tracks may be apart and still fuse")
     parser.add_argument("--merge-radius-sweep", default="0.0,0.8,1.5")
+    parser.add_argument("--pool-radius", type=float, default=0.0,
+                        help="space-time pooling radius in metres (0 disables)")
+    parser.add_argument("--pool-frames", type=int, default=3,
+                        help="space-time pooling half-window in scans")
     parser.add_argument(
         "--order",
         choices=("fuse_then_aggregate", "aggregate_then_fuse"),
@@ -668,6 +672,39 @@ def merge_colocated_tracks(sequence, sensor, frame, track_ids, points_xy,
     return merged
 
 
+def neighbourhood_scores(sequence, sensor, frame, points_xy, scores, radius,
+                         frames):
+    """Average each detection's score with its space-time neighbours.
+
+    Track association is one way to group detections that belong to one
+    object; it is also the place where the remaining error lives, because a
+    fragmented track averages fewer points. Pooling over a fixed neighbourhood
+    (radius metres, plus or minus a few scans) estimates the same object-level
+    score without depending on association being correct, at the cost of
+    blurring two objects that are genuinely adjacent.
+    """
+
+    output = np.array(scores, dtype=np.float64, copy=True)
+    for name in sorted(set(sequence.tolist())):
+        for sensor_id in sorted(set(sensor[sequence == name].tolist())):
+            mask = (sequence == name) & (sensor == sensor_id)
+            rows = np.flatnonzero(mask)
+            if len(rows) <= 1:
+                continue
+            # Scale each axis so one unit of Euclidean distance is (radius
+            # metres) or (frames scans), i.e. the query ball is the gate.
+            points = np.column_stack(
+                (points_xy[rows] / float(radius), frame[rows] / float(frames))
+            )
+            tree = cKDTree(points)
+            for local, row in enumerate(rows):
+                neighbours = tree.query_ball_point(points[local], 1.0)
+                if len(neighbours) <= 1:
+                    continue
+                output[row] = scores[rows[neighbours]].mean()
+    return output
+
+
 def aggregate_track_scores(track_ids, scores, aggregate, weight=1.0):
     """Replace each point's score with its track's aggregated score.
 
@@ -962,6 +999,16 @@ def main():
             )
         weight = args.weight
 
+    if args.pool_radius > 0:
+        val_scores = neighbourhood_scores(
+            val_sequence, val_sensor, val_frame, val_xy, val_scores,
+            args.pool_radius, args.pool_frames,
+        )
+        test_scores = neighbourhood_scores(
+            test_sequence, test_sensor, test_frame, test_xy, test_scores,
+            args.pool_radius, args.pool_frames,
+        )
+
     if args.threshold_space == "rank":
         # Thresholding the aggregate's quantile rather than its value: the
         # validation and test splits can differ by a scale shift in the
@@ -989,6 +1036,8 @@ def main():
             "merge_time_gap": args.merge_time_gap,
             "combine_sensors": bool(args.combine_sensors),
             "threshold_space": args.threshold_space,
+            "pool_radius": args.pool_radius,
+            "pool_frames": args.pool_frames,
             "order": args.order,
             "family": args.family,
             "fusion": args.fusion,
