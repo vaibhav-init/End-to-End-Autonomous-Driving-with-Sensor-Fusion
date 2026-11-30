@@ -31,6 +31,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 
 from evaluate_track_aggregation import (
+    bootstrap_f1,
     build_tracks,
     gather_per_point,
     load_dump_with_geometry,
@@ -54,6 +55,8 @@ def parse_args():
     parser.add_argument("--max-gap", type=int, default=5)
     parser.add_argument("--velocity-alpha", type=float, default=0.6)
     parser.add_argument("--plateau-slack", type=float, default=0.002)
+    parser.add_argument("--bootstrap", type=int, default=2000)
+    parser.add_argument("--seed", type=int, default=20261130)
     parser.add_argument("--output", required=True)
     return parser.parse_args()
 
@@ -337,7 +340,16 @@ def main():
                 model.coef_[0],
             )
         }
+    rng = np.random.default_rng(args.seed)
+    learned = results["learned_track"]
+    test_rank = rank_normalise(
+        expand(test_tracks, test_ids, model.predict_proba(test_features)[:, 1])
+    )
     report = {
+        "bootstrap": bootstrap_f1(
+            test_target, test_sequence, test_rank >= learned["val_threshold"],
+            args.bootstrap, rng,
+        ),
         "protocol": {
             "note": (
                 "classifier fitted on validation only; threshold by "
