@@ -679,7 +679,7 @@ def merge_colocated_tracks(sequence, sensor, frame, track_ids, points_xy,
 
 
 def neighbourhood_scores(sequence, sensor, frame, points_xy, scores, radius,
-                         frames):
+                         frames, combine_sensors=False):
     """Average each detection's score with its space-time neighbours.
 
     Track association is one way to group detections that belong to one
@@ -692,8 +692,14 @@ def neighbourhood_scores(sequence, sensor, frame, points_xy, scores, radius,
 
     output = np.array(scores, dtype=np.float64, copy=True)
     for name in sorted(set(sequence.tolist())):
-        for sensor_id in sorted(set(sensor[sequence == name].tolist())):
-            mask = (sequence == name) & (sensor == sensor_id)
+        if combine_sensors:
+            sensor_groups = [None]
+        else:
+            sensor_groups = sorted(set(sensor[sequence == name].tolist()))
+        for sensor_id in sensor_groups:
+            mask = sequence == name
+            if sensor_id is not None:
+                mask = mask & (sensor == sensor_id)
             rows = np.flatnonzero(mask)
             if len(rows) <= 1:
                 continue

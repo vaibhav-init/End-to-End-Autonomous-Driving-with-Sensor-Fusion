@@ -216,11 +216,17 @@ def main():
     val_amp = relative_amplitude(val_sequence, val_indices)
     test_amp = relative_amplitude(test_sequence, test_indices)
 
+    # Pool across both sensors: their observations of one object sit ~0.46 m
+    # apart because the sensors are mounted at different points on the car, so
+    # a single-sensor pool cannot see the other radar's evidence. The track
+    # model is free to discount this feature if it is not informative.
     val_pooled = neighbourhood_scores(
-        val_sequence, val_sensor, val_frame, val_xy, val_score, 0.8, 2
+        val_sequence, val_sensor, val_frame, val_xy, val_score, 1.2, 2,
+        combine_sensors=True,
     )
     test_pooled = neighbourhood_scores(
-        test_sequence, test_sensor, test_frame, test_xy, test_score, 0.8, 2
+        test_sequence, test_sensor, test_frame, test_xy, test_score, 1.2, 2,
+        combine_sensors=True,
     )
 
     val_tracks = build_tracks(
