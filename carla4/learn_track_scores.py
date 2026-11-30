@@ -276,17 +276,20 @@ def main():
             ),
         }
 
-    coefficients = {
-        name: float(value)
+    coefficients = None
+    if chosen == "logistic":
+        coefficients = {
+            name: float(value)
         for name, value in zip(
-            [
-                "log_points", "frames", "mean", "median", "std", "min", "max",
-                "p90", "iqr", "x_std", "y_std", "mean_range",
-                "abs_doppler", "doppler_std", "mean_rel_amp", "rel_amp_std",
-            ],
-            model.coef_[0],
-        )
-    }
+                [
+                    "log_points", "frames", "mean", "median", "std", "min",
+                    "max", "p90", "iqr", "x_std", "y_std", "mean_range",
+                    "abs_doppler", "doppler_std", "mean_rel_amp",
+                    "rel_amp_std",
+                ],
+                model.coef_[0],
+            )
+        }
     report = {
         "protocol": {
             "note": (
@@ -302,7 +305,7 @@ def main():
             "test_tracks": int(len(test_ids)),
         },
         "chosen_family": chosen,
-        "coefficients": coefficients if chosen == "logistic" else None,
+        "coefficients": coefficients,
         "results": results,
     }
     output = Path(args.output)
@@ -322,11 +325,12 @@ def main():
             f"{block['test']['f1']:7.4f}"
         )
     print()
-    print("largest coefficients:")
-    for name, value in sorted(
-        coefficients.items(), key=lambda item: abs(item[1]), reverse=True
-    )[:6]:
-        print(f"  {name:18s} {value:+.3f}")
+    if coefficients is not None:
+        print("largest coefficients:")
+        for name, value in sorted(
+            coefficients.items(), key=lambda item: abs(item[1]), reverse=True
+        )[:6]:
+            print(f"  {name:18s} {value:+.3f}")
     print(f"wrote {output}")
 
 
