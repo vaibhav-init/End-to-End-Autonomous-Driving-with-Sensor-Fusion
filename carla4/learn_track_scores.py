@@ -27,6 +27,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 
 from evaluate_track_aggregation import (
@@ -65,6 +66,29 @@ def point_positions(sequence, indices, positions):
         output[mask, 0] = x[indices[mask]]
         output[mask, 1] = y[indices[mask]]
     return output
+
+
+def cross_fitted_predictions(track_ids, ids, features, labels, sizes, sequence,
+                            model_factory):
+    """Score every validation track with a model that never saw its sequence.
+
+    Comparing feature sets or model families on a fit-on-validation score is
+    meaningless -- the model has memorised those tracks. This leaves each
+    sequence out in turn so the comparison is honest.
+    """
+
+    predicted = np.full(len(features), np.nan)
+    for name in sorted(set(sequence.tolist())):
+        held_tracks = np.unique(track_ids[sequence == name])
+        is_held = np.isin(ids, held_tracks)
+        if is_held.all() or not is_held.any():
+            continue
+        model = model_factory()
+        model.fit(
+            features[~is_held], labels[~is_held], sample_weight=sizes[~is_held]
+        )
+        predicted[is_held] = model.predict_proba(features[is_held])[:, 1]
+    return predicted
 
 
 def track_descriptors(track_ids, scores, frame, xy, doppler, relative_amplitude):
@@ -177,9 +201,38 @@ def main():
     )
     val_labels, val_sizes = track_labels(val_tracks, val_ids, val_target)
 
-    model = LogisticRegression(
-        C=1.0, max_iter=2000, class_weight="balanced"
+    families = {
+        "logistic": lambda: LogisticRegression(
+            C=1.0, max_iter=2000, class_weight="balanced"
+        ),
+        "gradient_boosting": lambda: HistGradientBoostingClassifier(
+            max_depth=3, max_iter=200, learning_rate=0.05,
+            class_weight="balanced",
+        ),
+    }
+    validation_scores = {}
+    for family, factory in families.items():
+        validation_scores[family] = cross_fitted_predictions(
+            val_tracks, val_ids, val_features, val_labels, val_sizes,
+            val_sequence, factory,
+        )
+    # Pick the family by the cross-fitted validation score, before test is read.
+    def validation_f1(values):
+        finite = np.isfinite(values)
+        threshold = threshold_plateau(
+            val_target[finite], values[finite], args.plateau_slack
+        )
+        return confusion(val_target[finite], values[finite], threshold)["f1"]
+
+    ranking = sorted(
+        families, key=lambda name: validation_f1(validation_scores[name]),
+        reverse=True,
     )
+    chosen = ranking[0]
+    print(f"cross-fitted validation F1 by family: "
+          + ", ".join(f"{name} {validation_f1(validation_scores[name]):.4f}"
+                      for name in ranking))
+    model = families[chosen]()
     model.fit(val_features, val_labels, sample_weight=val_sizes)
 
     def expand(track_ids, ids, probabilities):
@@ -199,6 +252,10 @@ def main():
             fixed_aggregate(val_tracks, val_score),
             fixed_aggregate(test_tracks, test_score),
         ),
+        "learned_track_crossfit": (
+            expand(val_tracks, val_ids, validation_scores[chosen]),
+            None,
+        ),
         "learned_track": (
             expand(val_tracks, val_ids, model.predict_proba(val_features)[:, 1]),
             expand(
@@ -208,12 +265,15 @@ def main():
     }
     for name, (val_values, test_values) in configs.items():
         val_rank = rank_normalise(val_values)
-        test_rank = rank_normalise(test_values)
         threshold = threshold_plateau(val_target, val_rank, args.plateau_slack)
         results[name] = {
             "val_threshold": threshold,
             "val": confusion(val_target, val_rank, threshold),
-            "test": confusion(test_target, test_rank, threshold),
+            "test": None
+            if test_values is None
+            else confusion(
+                test_target, rank_normalise(test_values), threshold
+            ),
         }
 
     coefficients = {
@@ -241,7 +301,8 @@ def main():
             "val_tracks": int(len(val_ids)),
             "test_tracks": int(len(test_ids)),
         },
-        "coefficients": coefficients,
+        "chosen_family": chosen,
+        "coefficients": coefficients if chosen == "logistic" else None,
         "results": results,
     }
     output = Path(args.output)
@@ -250,10 +311,13 @@ def main():
         json.dump(report, handle, indent=2, sort_keys=True)
         handle.write("\n")
 
-    print(f"{'rule':20s} {'valF1':>7s} {'testP':>7s} {'testR':>7s} {'testF1':>7s}")
+    print(f"{'rule':26s} {'valF1':>7s} {'testP':>7s} {'testR':>7s} {'testF1':>7s}")
     for name, block in results.items():
+        if block["test"] is None:
+            print(f"{name:26s} {block['val']['f1']:7.4f}   (validation only)")
+            continue
         print(
-            f"{name:20s} {block['val']['f1']:7.4f} "
+            f"{name:26s} {block['val']['f1']:7.4f} "
             f"{block['test']['precision']:7.4f} {block['test']['recall']:7.4f} "
             f"{block['test']['f1']:7.4f}"
         )
