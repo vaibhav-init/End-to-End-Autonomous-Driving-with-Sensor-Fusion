@@ -201,6 +201,10 @@ def main():
     )
     val_labels, val_sizes = track_labels(val_tracks, val_ids, val_target)
 
+    def expand(track_ids, ids, probabilities):
+        lookup = dict(zip(ids.tolist(), probabilities.tolist()))
+        return np.array([lookup[int(track)] for track in track_ids])
+
     families = {
         "logistic": lambda: LogisticRegression(
             C=1.0, max_iter=2000, class_weight="balanced"
@@ -218,11 +222,11 @@ def main():
         )
     # Pick the family by the cross-fitted validation score, before test is read.
     def validation_f1(values):
-        finite = np.isfinite(values)
+        expanded = rank_normalise(expand(val_tracks, val_ids, values))
         threshold = threshold_plateau(
-            val_target[finite], values[finite], args.plateau_slack
+            val_target, expanded, args.plateau_slack
         )
-        return confusion(val_target[finite], values[finite], threshold)["f1"]
+        return confusion(val_target, expanded, threshold)["f1"]
 
     ranking = sorted(
         families, key=lambda name: validation_f1(validation_scores[name]),
@@ -234,10 +238,6 @@ def main():
                       for name in ranking))
     model = families[chosen]()
     model.fit(val_features, val_labels, sample_weight=val_sizes)
-
-    def expand(track_ids, ids, probabilities):
-        lookup = dict(zip(ids.tolist(), probabilities.tolist()))
-        return np.array([lookup[int(track)] for track in track_ids])
 
     def fixed_aggregate(track_ids, score):
         output = score.copy()
