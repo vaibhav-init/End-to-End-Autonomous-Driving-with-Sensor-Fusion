@@ -91,11 +91,15 @@ def cross_fitted_predictions(track_ids, ids, features, labels, sizes, sequence,
     return predicted
 
 
-def track_descriptors(track_ids, scores, frame, xy, doppler, relative_amplitude):
+def track_descriptors(track_ids, scores, frame, xy, doppler,
+                     relative_amplitude, pooled=None):
     """One row of descriptors per track.
 
     Deliberately made of scale-free or physically interpretable quantities so
-    that a model fitted on validation has a chance of holding on test.
+    that a model fitted on validation has a chance of holding on test. Only
+    quantities a vehicle can observe are used -- geometry, Doppler, amplitude,
+    detector score and time. Annotation fields such as class_id, is_main and
+    bounce_type are deliberately excluded because they are labels.
     """
 
     rows = []
@@ -104,6 +108,27 @@ def track_descriptors(track_ids, scores, frame, xy, doppler, relative_amplitude)
         selected = track_ids == track
         values = scores[selected]
         points = xy[selected]
+        frames = frame[selected]
+        ranges = np.hypot(points[:, 0], points[:, 1])
+        span = int(frames.max() - frames.min()) + 1
+        per_frame = [
+            ranges[frames == value].mean() for value in np.unique(frames)
+        ]
+        frame_values = np.unique(frames).astype(np.float64)
+        range_slope = (
+            float(np.polyfit(frame_values, np.array(per_frame), 1)[0])
+            if len(frame_values) > 1
+            else 0.0
+        )
+        doppler_per_frame = [
+            doppler[selected][frames == value].mean()
+            for value in np.unique(frames)
+        ]
+        doppler_slope = (
+            float(np.polyfit(frame_values, np.array(doppler_per_frame), 1)[0])
+            if len(frame_values) > 1
+            else 0.0
+        )
         rows.append(
             [
                 np.log1p(selected.sum()),
@@ -123,6 +148,13 @@ def track_descriptors(track_ids, scores, frame, xy, doppler, relative_amplitude)
                 relative_amplitude[selected].mean(),
                 relative_amplitude[selected].std()
                 if selected.sum() > 1
+                else 0.0,
+                len(np.unique(frames)) / float(span),
+                range_slope,
+                doppler_slope,
+                float(np.median(pooled[selected])) if pooled is not None else 0.0,
+                float(pooled[selected].mean() - values.mean())
+                if pooled is not None
                 else 0.0,
             ]
         )
@@ -184,6 +216,13 @@ def main():
     val_amp = relative_amplitude(val_sequence, val_indices)
     test_amp = relative_amplitude(test_sequence, test_indices)
 
+    val_pooled = neighbourhood_scores(
+        val_sequence, val_sensor, val_frame, val_xy, val_score, 0.8, 2
+    )
+    test_pooled = neighbourhood_scores(
+        test_sequence, test_sensor, test_frame, test_xy, test_score, 0.8, 2
+    )
+
     val_tracks = build_tracks(
         val_sequence, val_sensor, val_frame, val_xy,
         args.cluster_gate, args.track_gate, args.max_gap, args.velocity_alpha,
@@ -194,10 +233,11 @@ def main():
     )
 
     val_features, val_ids = track_descriptors(
-        val_tracks, val_score, val_frame, val_xy, val_vr, val_amp
+        val_tracks, val_score, val_frame, val_xy, val_vr, val_amp, val_pooled
     )
     test_features, test_ids = track_descriptors(
-        test_tracks, test_score, test_frame, test_xy, test_vr, test_amp
+        test_tracks, test_score, test_frame, test_xy, test_vr, test_amp,
+        test_pooled,
     )
     val_labels, val_sizes = track_labels(val_tracks, val_ids, val_target)
 
@@ -285,7 +325,8 @@ def main():
                     "log_points", "frames", "mean", "median", "std", "min",
                     "max", "p90", "iqr", "x_std", "y_std", "mean_range",
                     "abs_doppler", "doppler_std", "mean_rel_amp",
-                    "rel_amp_std",
+                    "rel_amp_std", "coverage", "range_slope",
+                    "doppler_slope", "pooled_median", "pooled_minus_track",
                 ],
                 model.coef_[0],
             )
